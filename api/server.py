@@ -4,6 +4,7 @@ PhishAI Guard – Python Flask API Server
 Serves the analysis engine over HTTP.
 """
 
+from contextlib import contextmanager
 import json
 import sys
 import os
@@ -35,12 +36,27 @@ CORS(app)
 orchestrator = PhishAIOrchestrator()
 
 # Initialize SQLite database
-if os.environ.get("VERCEL") == "1":
+if os.environ.get("PHISHAI_DB_PATH"):
+    DB_PATH = Path(os.environ["PHISHAI_DB_PATH"])
+elif os.environ.get("VERCEL") == "1":
     DB_PATH = Path("/tmp/history.db")
 else:
     DB_PATH = Path(__file__).parent / "history.db"
+@contextmanager
+def get_db_connection():
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
+    with get_db_connection() as conn:
         conn.execute('''CREATE TABLE IF NOT EXISTS history
             (id INTEGER PRIMARY KEY AUTOINCREMENT,
              timestamp TEXT,
@@ -59,16 +75,39 @@ def index():
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     try:
-        data = request.get_json(force=True)
+        data = request.get_json(force=True, silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Request body must be a valid JSON object"}), 400
+
+        transaction = data.get("transaction")
+        if transaction is None:
+            transaction = {}
+        elif not isinstance(transaction, dict):
+            return jsonify({"success": False, "error": "'transaction' must be an object"}), 400
+
+        try:
+            tx_amount = float(transaction.get("amount", 0) or 0)
+            tx_freq = int(transaction.get("frequency", 0) or 0)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "error": "Invalid numeric values in 'transaction'"}), 400
+
+        if tx_amount < 0 or tx_freq < 0:
+            return jsonify({"success": False, "error": "'transaction' amount and frequency must be non-negative"}), 400
+
+        headers = data.get("headers")
+        if headers is None:
+            headers = {}
+        elif not isinstance(headers, dict):
+            return jsonify({"success": False, "error": "'headers' must be an object"}), 400
 
         req = AnalysisRequest(
-            text=data.get("text", ""),
-            url=data.get("url", ""),
-            transaction_amount=float(data.get("transaction", {}).get("amount", 0)),
-            transaction_frequency=int(data.get("transaction", {}).get("frequency", 0)),
-            sender_email=data.get("sender_email", ""),
-            headers=data.get("headers", {}),
-            session_id=data.get("session_id", "")
+            text=str(data.get("text", "") or ""),
+            url=str(data.get("url", "") or ""),
+            transaction_amount=tx_amount,
+            transaction_frequency=tx_freq,
+            sender_email=str(data.get("sender_email", "") or ""),
+            headers=headers,
+            session_id=str(data.get("session_id", "") or "")
         )
 
         result = orchestrator.analyze(req)
@@ -76,7 +115,7 @@ def analyze():
 
         # Store in history DB
         preview = (data.get("text", "") or data.get("url", "") or "Transaction")[:60]
-        with sqlite3.connect(DB_PATH) as conn:
+        with get_db_connection() as conn:
             conn.execute('''INSERT INTO history (timestamp, score, risk_level, attack_type, preview)
                             VALUES (?, ?, ?, ?, ?)''',
                          (result_dict["timestamp"], result_dict["final_score"], 
@@ -90,7 +129,7 @@ def analyze():
 
 @app.route("/api/history", methods=["GET"])
 def get_history():
-    with sqlite3.connect(DB_PATH) as conn:
+    with get_db_connection() as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute("SELECT * FROM history ORDER BY id DESC LIMIT 5")
@@ -100,7 +139,7 @@ def get_history():
 
 @app.route("/api/stats", methods=["GET"])
 def get_stats():
-    with sqlite3.connect(DB_PATH) as conn:
+    with get_db_connection() as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute("SELECT score, risk_level FROM history")
@@ -127,7 +166,7 @@ def get_stats():
 
 @app.route("/api/export", methods=["GET"])
 def export_history():
-    with sqlite3.connect(DB_PATH) as conn:
+    with get_db_connection() as conn:
         cur = conn.cursor()
         cur.execute("SELECT id, timestamp, score, risk_level, attack_type, preview FROM history ORDER BY id DESC")
         rows = cur.fetchall()
@@ -203,5 +242,7 @@ def health():
 
 
 if __name__ == "__main__":
-    print("PhishAI Guard API starting on http://localhost:5000")
-    app.run(debug=True, port=5000, host="0.0.0.0")
+    debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1"
+    port = int(os.environ.get("PORT", "5000"))
+    print(f"PhishAI Guard API starting on http://localhost:{port} (debug={debug_mode})")
+    app.run(debug=debug_mode, port=port, host="0.0.0.0")
